@@ -1,0 +1,18 @@
+{
+  "name": "agy-project-organizer",
+  "displayName": "Antigravity Project Organizer",
+  "version": "1.0.0",
+  "description": "Audit Antigravity workspaces, group repositories into budget-safe Anchor-first sidebar projects, safely back up and roll back project JSONs, and migrate CLI Project sessions across Linux, macOS, WSL, and Windows.",
+  "author": {
+    "name": "sudravirodhin",
+    "url": "https://github.com/sudravirodhin"
+  },
+  "homepage": "https://github.com/sudravirodhin/agy-project-organizer",
+  "repository": "https://github.com/sudravirodhin/agy-project-organizer",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Audit my workspace repos and Antigravity rule token budgets",
+    "Group my repos into Anchor-first sidebar projects safely",
+    "Back up my Antigravity projects and migrate active CLI Project threads"
+  ]
+}
