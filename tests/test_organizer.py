@@ -33,13 +33,31 @@ def _write_text(path: str, text: str) -> None:
 
 def _init_git_repo(repo_dir: str, with_commit: bool = True, branch: str = "main") -> None:
     os.makedirs(repo_dir, exist_ok=True)
-    subprocess.run(["git", "-C", repo_dir, "init", "-b", branch], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    git_env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    subprocess.run(
+        ["git", "-c", "init.templateDir=", "-C", repo_dir, "init", "-b", branch],
+        env=git_env,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     if with_commit:
-        subprocess.run(["git", "-C", repo_dir, "config", "user.name", "Tester"], check=True)
-        subprocess.run(["git", "-C", repo_dir, "config", "user.email", "tester@example.com"], check=True)
+        empty_hooks = os.path.join(repo_dir, ".git", "empty-hooks")
+        os.makedirs(empty_hooks, exist_ok=True)
+        subprocess.run(["git", "-C", repo_dir, "config", "user.name", "Tester"], env=git_env, check=True)
+        subprocess.run(["git", "-C", repo_dir, "config", "user.email", "tester@example.com"], env=git_env, check=True)
+        subprocess.run(["git", "-C", repo_dir, "config", "core.hooksPath", empty_hooks], env=git_env, check=True)
+        subprocess.run(["git", "-C", repo_dir, "config", "commit.gpgsign", "false"], env=git_env, check=True)
+        subprocess.run(["git", "-C", repo_dir, "config", "core.autocrlf", "false"], env=git_env, check=True)
         _write_text(os.path.join(repo_dir, "README.md"), "# Test Repo\n")
-        subprocess.run(["git", "-C", repo_dir, "add", "README.md"], check=True)
-        subprocess.run(["git", "-C", repo_dir, "commit", "-m", "init"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", repo_dir, "add", "README.md"], env=git_env, check=True)
+        subprocess.run(
+            ["git", "-C", repo_dir, "commit", "--no-verify", "-m", "init"],
+            env=git_env,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
 
 class TestAuditEnv(unittest.TestCase):
@@ -183,6 +201,39 @@ class TestStageProjects(unittest.TestCase):
             no_anchor_entry = entries[1]
             self.assertEqual(len(no_anchor_entry["resources"]), 1)
             self.assertEqual(no_anchor_entry["resources"][0]["folder"], "isolated")
+
+    def test_init_git_repo_isolated_from_global_hooks_and_gpgsign(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hooks_dir = os.path.join(tmp, "global-hooks")
+            os.makedirs(hooks_dir)
+            hook_path = os.path.join(hooks_dir, "commit-msg")
+            _write_text(hook_path, "#!/bin/sh\nexit 1\n")
+            os.chmod(hook_path, 0o755)
+
+            gitconfig_path = os.path.join(tmp, "global.gitconfig")
+            hooks_posix = hooks_dir.replace("\\", "/")
+            _write_text(
+                gitconfig_path,
+                f"[core]\n\thooksPath = {hooks_posix}\n"
+                "[commit]\n\tgpgsign = true\n"
+                "[gpg]\n\tprogram = nonexistent-gpg-for-test\n",
+            )
+
+            repo_dir = os.path.join(tmp, "isolated-repo")
+            prev_global = os.environ.get("GIT_CONFIG_GLOBAL")
+            os.environ["GIT_CONFIG_GLOBAL"] = gitconfig_path
+            try:
+                _init_git_repo(repo_dir, with_commit=True, branch="main")
+            finally:
+                if prev_global is None:
+                    os.environ.pop("GIT_CONFIG_GLOBAL", None)
+                else:
+                    os.environ["GIT_CONFIG_GLOBAL"] = prev_global
+
+            info = audit_env.detect_git_info(repo_dir)
+            self.assertTrue(info["is_git"])
+            self.assertTrue(info["has_commits"])
+            self.assertEqual(info["default_branch"], "main")
 
 
 class TestBackupRestore(unittest.TestCase):
