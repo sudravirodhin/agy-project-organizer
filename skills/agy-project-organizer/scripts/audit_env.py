@@ -2,6 +2,7 @@
 """Audit Antigravity projects, workspace repos, and rules/customization token budgets."""
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -97,15 +98,24 @@ def parse_skill_index_bytes(skill_md_path):
     return name, len(injected.encode("utf-8"))
 
 
-def _git_out(repo_path, args):
+def _git_run(repo_path, args):
     try:
-        return subprocess.check_output(
+        proc = subprocess.run(
             ["git", "-C", repo_path] + args,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-        ).strip()
+            encoding="utf-8",
+            errors="replace",
+        )
+        return proc.returncode, proc.stdout.strip()
     except (subprocess.SubprocessError, OSError):
-        return ""
+        return 1, ""
+
+
+def _git_out(repo_path, args):
+    rc, out = _git_run(repo_path, args)
+    return out if rc == 0 else ""
 
 
 def detect_git_info(repo_path):
@@ -121,23 +131,17 @@ def detect_git_info(repo_path):
             "last_commit": "",
         }
 
-    has_commits = (
-        subprocess.run(
-            ["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", "HEAD"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode
-        == 0
-    )
+    log_rc, last_commit = _git_run(repo_path, ["log", "-1", "--format=%cs"])
+    has_commits = log_rc == 0
+    if not has_commits:
+        last_commit = ""
+
     origin_head = _git_out(repo_path, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
     if origin_head.startswith("origin/"):
         origin_head = origin_head[len("origin/"):]
-    cur_branch = _git_out(repo_path, ["rev-parse", "--abbrev-ref", "HEAD"])
+    cur_branch = _git_out(repo_path, ["symbolic-ref", "--short", "HEAD"])
     if cur_branch == "HEAD":
         cur_branch = ""
-    if not cur_branch:
-        cur_branch = _git_out(repo_path, ["symbolic-ref", "--short", "HEAD"])
-    last_commit = _git_out(repo_path, ["log", "-1", "--format=%cs"]) if has_commits else ""
     default_branch = origin_head or cur_branch
     return {
         "is_git": True,
@@ -307,7 +311,7 @@ def measure_global_floor(gemini_dir):
     }
 
 
-def compute_project_budget(folder_paths, global_floor, anchor_path=None):
+def compute_project_budget(folder_paths, global_floor, anchor_path=None, repo_cache=None):
     """Compute nominal (4 B/tok) and conservative (3.5 B/tok) rule & customization budgets."""
     anchor_real = norm_real(anchor_path) if anchor_path else None
     seen_real = set()
@@ -325,7 +329,15 @@ def compute_project_budget(folder_paths, global_floor, anchor_path=None):
         if rp in seen_real or not os.path.isdir(fp):
             continue
         seen_real.add(rp)
-        stats = measure_repo(fp, anchor_real=anchor_real if rp != anchor_real else None)
+        effective_anchor = anchor_real if rp != anchor_real else None
+        if repo_cache is not None:
+            cache_key = (rp, effective_anchor)
+            stats = repo_cache.get(cache_key)
+            if stats is None:
+                stats = measure_repo(fp, anchor_real=effective_anchor)
+                repo_cache[cache_key] = stats
+        else:
+            stats = measure_repo(fp, anchor_real=effective_anchor)
         sub_raw_bytes += stats["raw_rules_bytes"]
         sub_eff_bytes += stats["eff_rules_bytes"]
         sk_count += len(stats["skills"])
@@ -373,7 +385,7 @@ def parse_resource_paths(project_obj):
     return paths
 
 
-def _collect_repo_entry(repo_path, anchor_real=None):
+def _collect_repo_entry(repo_path, anchor_real=None, precomputed_stats=None):
     is_link = os.path.islink(repo_path)
     git_info = (
         detect_git_info(repo_path)
@@ -387,10 +399,13 @@ def _collect_repo_entry(repo_path, anchor_real=None):
             "last_commit": "",
         }
     )
-    rep_stats = measure_repo(
-        repo_path,
-        anchor_real=anchor_real if norm_real(repo_path) != anchor_real else None,
-    )
+    if precomputed_stats is not None:
+        rep_stats = precomputed_stats
+    else:
+        rep_stats = measure_repo(
+            repo_path,
+            anchor_real=anchor_real if norm_real(repo_path) != anchor_real else None,
+        )
     return {
         "name": os.path.basename(repo_path),
         "path": repo_path,
@@ -419,9 +434,10 @@ def run_audit(workspace_root, projects_dir, anchor_name=None, gemini_dir=None, e
             print(f"Warning: anchor folder not found: {cand}", file=sys.stderr)
 
     anchor_real = norm_real(anchor_path) if anchor_path else None
+    anchor_path_norm = os.path.normcase(anchor_path) if anchor_path else None
 
     # Audit workspace directories and optional extra directories
-    repos = []
+    candidate_repos = []
     seen_repo_paths = set()
     if os.path.isdir(workspace_root):
         for name in sorted(os.listdir(workspace_root)):
@@ -434,7 +450,7 @@ def run_audit(workspace_root, projects_dir, anchor_name=None, gemini_dir=None, e
             if rp in seen_repo_paths:
                 continue
             seen_repo_paths.add(rp)
-            repos.append(_collect_repo_entry(p, anchor_real=anchor_real))
+            candidate_repos.append((p, rp))
 
     for extra in extra_dirs or []:
         if not extra or not extra.strip():
@@ -447,7 +463,30 @@ def run_audit(workspace_root, projects_dir, anchor_name=None, gemini_dir=None, e
         if rp in seen_repo_paths:
             continue
         seen_repo_paths.add(rp)
-        repos.append(_collect_repo_entry(ep, anchor_real=anchor_real))
+        candidate_repos.append((ep, rp))
+
+    def _collect_item(item):
+        p, _rp = item
+        precomputed = (
+            anchor_stats
+            if (anchor_stats is not None and os.path.normcase(os.path.abspath(p)) == anchor_path_norm)
+            else None
+        )
+        return _collect_repo_entry(p, anchor_real=anchor_real, precomputed_stats=precomputed)
+
+    if len(candidate_repos) > 1:
+        max_workers = min(8, len(candidate_repos), max(2, os.cpu_count() or 4))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            repos = list(executor.map(_collect_item, candidate_repos))
+    else:
+        repos = [_collect_item(item) for item in candidate_repos]
+
+    repo_cache = {}
+    for (_p, rp), repo in zip(candidate_repos, repos):
+        eff_anchor = anchor_real if rp != anchor_real else None
+        repo_cache[(rp, eff_anchor)] = repo["stats"]
+    if anchor_real and anchor_stats is not None:
+        repo_cache[(anchor_real, None)] = anchor_stats
 
     # Audit live projects
     live_projects = []
@@ -475,14 +514,36 @@ def run_audit(workspace_root, projects_dir, anchor_name=None, gemini_dir=None, e
                 continue
 
             paths = parse_resource_paths(obj)
-            missing = [p for p in paths if not os.path.isabs(p) or not os.path.isdir(p)]
-            existing = [p for p in paths if os.path.isabs(p) and os.path.isdir(p)]
-            has_anchor_first = bool(anchor_real and existing and norm_real(existing[0]) == anchor_real)
-            current_budget = compute_project_budget(existing, global_floor, anchor_path=anchor_path)
+            missing = []
+            existing = []
+            for p in paths:
+                if os.path.isabs(p) and os.path.isdir(p):
+                    existing.append(p)
+                else:
+                    missing.append(p)
+
+            existing_reals = [norm_real(p) for p in existing]
+            has_anchor_first = bool(anchor_real and existing_reals and existing_reals[0] == anchor_real)
+            current_budget = compute_project_budget(
+                existing,
+                global_floor,
+                anchor_path=anchor_path,
+                repo_cache=repo_cache,
+            )
             with_anchor_budget = None
             if anchor_path:
-                anchored_list = [anchor_path] + [p for p in existing if norm_real(p) != anchor_real]
-                with_anchor_budget = compute_project_budget(anchored_list, global_floor, anchor_path=anchor_path)
+                if has_anchor_first and os.path.basename(existing[0]) == os.path.basename(anchor_path):
+                    with_anchor_budget = current_budget
+                else:
+                    anchored_list = [anchor_path] + [
+                        p for p, rp in zip(existing, existing_reals) if rp != anchor_real
+                    ]
+                    with_anchor_budget = compute_project_budget(
+                        anchored_list,
+                        global_floor,
+                        anchor_path=anchor_path,
+                        repo_cache=repo_cache,
+                    )
 
             live_projects.append({
                 "file": fn,

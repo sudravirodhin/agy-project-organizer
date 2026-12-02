@@ -2,16 +2,44 @@
 """Inspect, migrate, rename, archive, unarchive, pin, and unpin Antigravity conversations via ConversationService."""
 
 import argparse
+import atexit
+import http.client
 import json
 import os
 import socket
 import sys
-import urllib.error
-import urllib.request
 import uuid
 
 DEFAULT_TIMEOUT = 60
 DEFAULT_PROJECTS_DIR = "~/.gemini/config/projects"
+_IDEMPOTENT_METHODS = frozenset({"ListConversations", "GetConversation", "UpdateConversation"})
+_HTTP_STATE = {"key": None, "conn": None}
+
+
+def _close_http_connection():
+    conn = _HTTP_STATE["conn"]
+    _HTTP_STATE["key"] = None
+    _HTTP_STATE["conn"] = None
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+atexit.register(_close_http_connection)
+
+
+def _get_http_connection(addr, timeout):
+    key = (addr, timeout)
+    conn = _HTTP_STATE["conn"]
+    if conn is not None and _HTTP_STATE["key"] == key:
+        return conn, getattr(conn, "sock", None) is not None
+    _close_http_connection()
+    conn = http.client.HTTPConnection(addr, timeout=timeout)
+    _HTTP_STATE["key"] = key
+    _HTTP_STATE["conn"] = conn
+    return conn, False
 
 
 def configure_stdio():
@@ -39,39 +67,56 @@ def call_conversation_service(method, payload, timeout=DEFAULT_TIMEOUT):
     if os.name == "nt" and addr.lower().startswith("localhost:"):
         addr = "127.0.0.1:" + addr.split(":", 1)[1]
 
-    url = f"http://{addr}/product.v1.ConversationService/{method}"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": token,
-        },
-        method="POST",
-    )
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"ConversationService/{method} returned HTTP {exc.code}: {body}") from exc
-    except (TimeoutError, socket.timeout) as exc:
-        raise RuntimeError(
-            f"ConversationService/{method} timed out after {timeout}s against {url}. "
-            "Re-run with a larger --timeout value."
-        ) from exc
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+    path = f"/product.v1.ConversationService/{method}"
+    url = f"http://{addr}{path}"
+    body_bytes = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": token,
+    }
+    max_attempts = 2 if method in _IDEMPOTENT_METHODS else 1
+
+    for attempt in range(max_attempts):
+        conn, was_reused = _get_http_connection(addr, timeout)
+        try:
+            conn.request("POST", path, body=body_bytes, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.will_close:
+                _close_http_connection()
+            if resp.status < 200 or resp.status >= 300:
+                err_body = raw.decode("utf-8", errors="replace")
+                raise RuntimeError(f"ConversationService/{method} returned HTTP {resp.status}: {err_body}")
+            return json.loads(raw.decode("utf-8"))
+        except http.client.RemoteDisconnected as exc:
+            _close_http_connection()
+            if attempt + 1 < max_attempts:
+                continue
+            raise RuntimeError(
+                f"Could not connect to {url}: {exc}. "
+                "If running inside a restricted terminal sandbox, re-run outside the sandbox."
+            ) from exc
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as exc:
+            _close_http_connection()
+            if was_reused and attempt + 1 < max_attempts:
+                continue
+            raise RuntimeError(
+                f"Could not connect to {url}: {exc}. "
+                "If running inside a restricted terminal sandbox, re-run outside the sandbox."
+            ) from exc
+        except (TimeoutError, socket.timeout) as exc:
+            _close_http_connection()
             raise RuntimeError(
                 f"ConversationService/{method} timed out after {timeout}s against {url}. "
                 "Re-run with a larger --timeout value."
             ) from exc
-        raise RuntimeError(
-            f"Could not connect to {url}: {exc.reason}. "
-            "If running inside a restricted terminal sandbox, re-run outside the sandbox."
-        ) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            _close_http_connection()
+            raise RuntimeError(
+                f"Could not connect to {url}: {exc}. "
+                "If running inside a restricted terminal sandbox, re-run outside the sandbox."
+            ) from exc
 
 
 def load_target_projects(projects_dir):
@@ -91,23 +136,43 @@ def load_target_projects(projects_dir):
     return sorted(targets, key=lambda x: x[0].lower())
 
 
-def cmd_list(args):
+def _list_all_conversations(timeout, page_size=100, include_archived=False, project_id="", target_ids=None):
     conversations = []
     page_token = ""
+    clamped_size = min(max(page_size, 1), 100)
+    remaining = set(target_ids) if target_ids else None
     while True:
         req = {
-            "pageSize": min(max(args.page_size, 1), 100),
-            "includeArchived": args.include_archived,
+            "pageSize": clamped_size,
+            "includeArchived": include_archived,
         }
-        if args.project_id:
-            req["projectId"] = args.project_id
+        if project_id:
+            req["projectId"] = project_id
         if page_token:
             req["pageToken"] = page_token
-        resp = call_conversation_service("ListConversations", req, timeout=args.timeout)
-        conversations.extend(resp.get("conversations", []))
+        resp = call_conversation_service("ListConversations", req, timeout=timeout)
+        page = resp.get("conversations", [])
+        conversations.extend(page)
+        if remaining is not None:
+            for conv in page:
+                cid = conv.get("id")
+                if cid in remaining:
+                    remaining.discard(cid)
+            if not remaining:
+                break
         page_token = resp.get("nextPageToken", "")
         if not page_token:
             break
+    return conversations
+
+
+def cmd_list(args):
+    conversations = _list_all_conversations(
+        args.timeout,
+        page_size=args.page_size,
+        include_archived=args.include_archived,
+        project_id=args.project_id,
+    )
 
     pinned_count = sum(1 for c in conversations if c.get("annotations", {}).get("pinned", False))
     unpinned_count = len(conversations) - pinned_count
@@ -209,11 +274,29 @@ def _update_annotation_flag(args, field, value, action_lower, action_past, skip_
             print(f"  UpdateConversation: conversationId={cid}, annotations={{{field}: {bool_str}}}")
         return
 
+    pinned_map = {}
+    if skip_pinned and len(args.conversation_ids) > 2:
+        listed = _list_all_conversations(
+            args.timeout,
+            page_size=100,
+            include_archived=True,
+            target_ids=args.conversation_ids,
+        )
+        for conv in listed:
+            cid = conv.get("id")
+            if cid:
+                pinned_map[cid] = bool((conv.get("annotations") or {}).get("pinned", False))
+
     for cid in args.conversation_ids:
         if skip_pinned:
-            got = call_conversation_service("GetConversation", {"conversationId": cid}, timeout=args.timeout)
-            conv = got.get("conversation", got)
-            if conv.get("annotations", {}).get("pinned", False):
+            if cid in pinned_map:
+                is_pinned = pinned_map[cid]
+            else:
+                got = call_conversation_service("GetConversation", {"conversationId": cid}, timeout=args.timeout)
+                conv = got.get("conversation", got)
+                is_pinned = bool((conv.get("annotations") or {}).get("pinned", False))
+                pinned_map[cid] = is_pinned
+            if is_pinned:
                 print(f"Skipping pinned conversation {cid} (pass --allow-pinned to override)")
                 continue
         resp = call_conversation_service(

@@ -4,14 +4,18 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
+import http.server
 import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
+from unittest import mock
 import uuid
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -127,6 +131,187 @@ class TestAuditEnv(unittest.TestCase):
             names = [r["name"] for r in report["repos"]]
             self.assertEqual(names, ["keep-me", "outside-repo"])
 
+    def test_detect_git_info_born_unborn_detached_and_origin_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            git_env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+            born = os.path.join(tmp, "born")
+            _init_git_repo(born, with_commit=True, branch="develop")
+            subprocess.run(
+                ["git", "-C", born, "update-ref", "refs/remotes/origin/develop", "HEAD"],
+                env=git_env,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", born, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop"],
+                env=git_env,
+                check=True,
+            )
+
+            born_info = audit_env.detect_git_info(born)
+            self.assertTrue(born_info["is_git"])
+            self.assertTrue(born_info["has_commits"])
+            self.assertEqual(born_info["current_branch"], "develop")
+            self.assertEqual(born_info["origin_head"], "develop")
+            self.assertEqual(born_info["default_branch"], "develop")
+            self.assertRegex(born_info["last_commit"], r"^\d{4}-\d{2}-\d{2}$")
+
+            unborn = os.path.join(tmp, "unborn")
+            _init_git_repo(unborn, with_commit=False, branch="trunk")
+            unborn_info = audit_env.detect_git_info(unborn)
+            self.assertTrue(unborn_info["is_git"])
+            self.assertFalse(unborn_info["has_commits"])
+            self.assertEqual(unborn_info["current_branch"], "trunk")
+            self.assertEqual(unborn_info["default_branch"], "trunk")
+            self.assertEqual(unborn_info["last_commit"], "")
+
+            detached = os.path.join(tmp, "detached")
+            _init_git_repo(detached, with_commit=True, branch="main")
+            subprocess.run(
+                ["git", "-C", detached, "checkout", "--detach", "HEAD"],
+                env=git_env,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            detached_info = audit_env.detect_git_info(detached)
+            self.assertTrue(detached_info["is_git"])
+            self.assertTrue(detached_info["has_commits"])
+            self.assertEqual(detached_info["current_branch"], "")
+            self.assertEqual(detached_info["default_branch"], "")
+            self.assertRegex(detached_info["last_commit"], r"^\d{4}-\d{2}-\d{2}$")
+
+            plain = os.path.join(tmp, "plain")
+            os.makedirs(plain)
+            self.assertFalse(audit_env.detect_git_info(plain)["is_git"])
+
+    def test_run_audit_parallel_order_and_repo_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            anchor = os.path.join(ws, "workbench")
+            _write_text(os.path.join(anchor, "AGENTS.md"), "# Workbench\n")
+            _write_text(
+                os.path.join(anchor, ".agents", "skills", "shared-sk", "SKILL.md"),
+                "---\nname: shared-sk\ndescription: shared anchor skill\n---\n",
+            )
+
+            repo_names = ["alpha", "beta", "gamma", "delta"]
+            for idx, rname in enumerate(repo_names):
+                rpath = os.path.join(ws, rname)
+                _init_git_repo(rpath, with_commit=(idx % 2 == 0), branch="main")
+                _write_text(os.path.join(rpath, "AGENTS.md"), f"# {rname}\n")
+
+            extra = os.path.join(tmp, "zeta-extra")
+            _init_git_repo(extra, with_commit=True, branch="main")
+            _write_text(os.path.join(extra, "AGENTS.md"), "# Extra\n")
+
+            # Optional external symlink test when platform allows symlinks
+            symlink_created = False
+            try:
+                os.symlink(
+                    os.path.join(anchor, ".agents", "skills", "shared-sk"),
+                    os.path.join(ws, "alpha", ".agents", "skills", "shared-sk"),
+                    target_is_directory=True,
+                )
+                symlink_created = True
+            except OSError:
+                pass
+
+            projects = os.path.join(tmp, "projects")
+            gemini = os.path.join(tmp, ".gemini")
+            os.makedirs(projects)
+            os.makedirs(gemini)
+
+            # Live projects sharing workbench + repos to exercise memoization
+            p1_id = str(uuid.uuid4())
+            p2_id = str(uuid.uuid4())
+            p3_id = str(uuid.uuid4())
+            _write_text(
+                os.path.join(projects, f"{p1_id}.json"),
+                json.dumps({
+                    "id": p1_id,
+                    "name": "P1",
+                    "projectResources": {"resources": [
+                        {"folderUri": stage_projects.path_to_file_uri(anchor)},
+                        {"gitFolder": {
+                            "folderUri": stage_projects.path_to_file_uri(os.path.join(ws, "alpha")),
+                            "defaultBranch": "main",
+                        }},
+                    ]},
+                }),
+            )
+            _write_text(
+                os.path.join(projects, f"{p2_id}.json"),
+                json.dumps({
+                    "id": p2_id,
+                    "name": "P2",
+                    "projectResources": {"resources": [
+                        {"folderUri": stage_projects.path_to_file_uri(anchor)},
+                        {"gitFolder": {
+                            "folderUri": stage_projects.path_to_file_uri(os.path.join(ws, "alpha")),
+                            "defaultBranch": "main",
+                        }},
+                        {"gitFolder": {
+                            "folderUri": stage_projects.path_to_file_uri(extra),
+                            "defaultBranch": "main",
+                        }},
+                    ]},
+                }),
+            )
+            _write_text(
+                os.path.join(projects, f"{p3_id}.json"),
+                json.dumps({
+                    "id": p3_id,
+                    "name": "P3 No Anchor First",
+                    "projectResources": {"resources": [
+                        {"gitFolder": {
+                            "folderUri": stage_projects.path_to_file_uri(os.path.join(ws, "alpha")),
+                            "defaultBranch": "main",
+                        }},
+                    ]},
+                }),
+            )
+
+            with mock.patch.object(audit_env, "measure_repo", wraps=audit_env.measure_repo) as spy_measure:
+                report = audit_env.run_audit(
+                    ws,
+                    projects,
+                    anchor_name="workbench",
+                    gemini_dir=gemini,
+                    extra_dirs=[extra],
+                )
+
+            expected_order = ["alpha", "beta", "delta", "gamma", "workbench", "zeta-extra"]
+            self.assertEqual([r["name"] for r in report["repos"]], expected_order)
+            # Each unique repo + anchor measured only once across anchor, repos, and 3 live projects
+            self.assertEqual(spy_measure.call_count, len(expected_order))
+
+            lp_by_name = {lp["name"]: lp for lp in report["live_projects"]}
+            self.assertTrue(lp_by_name["P1"]["has_anchor_first"])
+            self.assertEqual(lp_by_name["P1"]["current_budget"], lp_by_name["P1"]["with_anchor_budget"])
+            self.assertFalse(lp_by_name["P3 No Anchor First"]["has_anchor_first"])
+
+            # Verify anchor_real cache key separation preserves external symlink exclusion
+            shared_cache = {}
+            alpha_dir = os.path.join(ws, "alpha")
+            gf = report["global_floor"]
+            b_with_anchor = audit_env.compute_project_budget(
+                [alpha_dir], gf, anchor_path=anchor, repo_cache=shared_cache
+            )
+            b_no_anchor = audit_env.compute_project_budget(
+                [alpha_dir], gf, anchor_path=None, repo_cache=shared_cache
+            )
+            self.assertEqual(
+                b_with_anchor,
+                audit_env.compute_project_budget([alpha_dir], gf, anchor_path=anchor, repo_cache=None),
+            )
+            self.assertEqual(
+                b_no_anchor,
+                audit_env.compute_project_budget([alpha_dir], gf, anchor_path=None, repo_cache=None),
+            )
+            if symlink_created:
+                self.assertEqual(b_with_anchor["workspace_skills"], 0)
+                self.assertEqual(b_no_anchor["workspace_skills"], 1)
+
 
 class TestStageProjects(unittest.TestCase):
     def test_path_to_file_uri(self) -> None:
@@ -235,6 +420,72 @@ class TestStageProjects(unittest.TestCase):
             self.assertTrue(info["has_commits"])
             self.assertEqual(info["default_branch"], "main")
 
+    def test_verify_git_branch_exact_match_prefix_shadowing_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "repo")
+            _init_git_repo(repo, with_commit=True, branch="main")
+            git_env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+            # Prefixed local sub-branches must neither false-positive nor shadow origin/feat
+            subprocess.run(["git", "-C", repo, "branch", "feat/sub"], env=git_env, check=True)
+            subprocess.run(
+                ["git", "-C", repo, "update-ref", "refs/remotes/origin/feat", "HEAD"],
+                env=git_env,
+                check=True,
+            )
+            subprocess.run(["git", "-C", repo, "branch", "onlyprefix/sub"], env=git_env, check=True)
+            subprocess.run(["git", "-C", repo, "tag", "v1.0.0"], env=git_env, check=True)
+
+            self.assertTrue(stage_projects.verify_git_branch(repo, "main"))
+            self.assertTrue(stage_projects.verify_git_branch(repo, "feat"))
+            self.assertFalse(stage_projects.verify_git_branch(repo, "onlyprefix"))
+            self.assertTrue(stage_projects.verify_git_branch(repo, "v1.0.0"))
+            self.assertFalse(stage_projects.verify_git_branch(repo, "nonexistent"))
+
+    def test_stage_projects_memoizes_git_and_repo_measurements(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            anchor = os.path.join(ws, "workbench")
+            app = os.path.join(ws, "app")
+            _write_text(os.path.join(anchor, "AGENTS.md"), "# Anchor\n")
+            _init_git_repo(app, with_commit=True, branch="main")
+            _write_text(os.path.join(app, "AGENTS.md"), "# App\n")
+
+            gemini = os.path.join(tmp, ".gemini")
+            os.makedirs(gemini)
+            spec_path = os.path.join(tmp, "spec.json")
+            _write_text(
+                spec_path,
+                json.dumps({
+                    "projects": [
+                        {"name": "P1", "resources": ["app"]},
+                        {"name": "P2", "resources": ["app"]},
+                        {"name": "P3 No Anchor", "anchor": False, "resources": ["app"]},
+                    ]
+                }),
+            )
+
+            out_dir = os.path.join(tmp, "staged")
+            with (
+                mock.patch.object(audit_env, "detect_git_info", wraps=audit_env.detect_git_info) as spy_git,
+                mock.patch.object(
+                    stage_projects, "verify_git_branch", wraps=stage_projects.verify_git_branch
+                ) as spy_br,
+                mock.patch.object(audit_env, "measure_repo", wraps=audit_env.measure_repo) as spy_meas,
+            ):
+                _pout, _mpath, entries = stage_projects.stage_projects(
+                    spec_path,
+                    out_dir,
+                    ws,
+                    anchor_name="workbench",
+                    gemini_dir=gemini,
+                )
+
+            self.assertEqual(len(entries), 3)
+            self.assertEqual(spy_git.call_count, 1)
+            self.assertEqual(spy_br.call_count, 1)
+            # anchor once + (app, anchor) once + (app, None) once = 3
+            self.assertEqual(spy_meas.call_count, 3)
+
 
 class TestBackupRestore(unittest.TestCase):
     def test_dry_run_backup_and_non_destructive_restore(self) -> None:
@@ -327,6 +578,188 @@ class TestCliSessions(unittest.TestCase):
             self.assertIn("Dry run", out)
             self.assertIn("test-model-id", out)
             self.assertIn("New Title", out)
+
+    def test_batch_archive_list_lookup_fallback_and_allow_pinned(self) -> None:
+        calls = []
+
+        def fake_rpc(method, payload, timeout=cli_sessions.DEFAULT_TIMEOUT):
+            calls.append((method, payload))
+            if method == "ListConversations":
+                if not payload.get("pageToken"):
+                    return {
+                        "conversations": [
+                            {"id": "c1", "annotations": {"pinned": False}},
+                            {"id": "c2", "annotations": {"pinned": True}},
+                        ],
+                        "nextPageToken": "page-2",
+                    }
+                return {
+                    "conversations": [
+                        {"id": "c3", "annotations": {"pinned": False, "archived": True}},
+                    ],
+                    "nextPageToken": "",
+                }
+            if method == "GetConversation":
+                cid = payload["conversationId"]
+                return {"conversation": {"id": cid, "annotations": {"pinned": cid == "c-pinned"}}}
+            if method == "UpdateConversation":
+                cid = payload["conversationId"]
+                return {"conversation": {"id": cid, "annotations": payload["annotations"]}}
+            raise AssertionError(f"Unexpected method {method}")
+
+        with mock.patch.object(cli_sessions, "call_conversation_service", side_effect=fake_rpc):
+            # Batch archive (>2 IDs) paginates ListConversations once and only falls back for missing ID c4
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cli_sessions.cmd_archive(
+                    types.SimpleNamespace(
+                        conversation_ids=["c1", "c2", "c3", "c4"],
+                        allow_pinned=False,
+                        yes=True,
+                        timeout=30,
+                    )
+                )
+            out = buf.getvalue()
+            self.assertIn("Archived c1", out)
+            self.assertIn("Skipping pinned conversation c2", out)
+            self.assertIn("Archived c3", out)
+            self.assertIn("Archived c4", out)
+            list_calls = [p for m, p in calls if m == "ListConversations"]
+            get_calls = [p for m, p in calls if m == "GetConversation"]
+            upd_calls = [p for m, p in calls if m == "UpdateConversation"]
+            self.assertEqual(len(list_calls), 2)
+            self.assertTrue(all(p["includeArchived"] and p["pageSize"] == 100 for p in list_calls))
+            self.assertEqual(get_calls, [{"conversationId": "c4"}])
+            self.assertEqual([p["conversationId"] for p in upd_calls], ["c1", "c3", "c4"])
+
+            # <=2 IDs keep direct GetConversation without ListConversations
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli_sessions.cmd_archive(
+                    types.SimpleNamespace(
+                        conversation_ids=["c1", "c-pinned"],
+                        allow_pinned=False,
+                        yes=True,
+                        timeout=30,
+                    )
+                )
+            self.assertFalse(any(m == "ListConversations" for m, _ in calls))
+            self.assertEqual([p["conversationId"] for m, p in calls if m == "GetConversation"], ["c1", "c-pinned"])
+            self.assertEqual([p["conversationId"] for m, p in calls if m == "UpdateConversation"], ["c1"])
+
+            # --allow-pinned skips both ListConversations and GetConversation
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli_sessions.cmd_archive(
+                    types.SimpleNamespace(
+                        conversation_ids=["c1", "c2", "c3"],
+                        allow_pinned=True,
+                        yes=True,
+                        timeout=30,
+                    )
+                )
+            self.assertEqual([m for m, _ in calls], ["UpdateConversation"] * 3)
+
+    def test_http_connection_pooling_proxy_bypass_loopback_and_retry_safety(self) -> None:
+        conn_count = 0
+        requests_seen = []
+        drop_next_on_method = set()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                nonlocal conn_count
+                conn_count += 1
+                super().setup()
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_req = self.rfile.read(length)
+                method = self.path.rsplit("/", 1)[-1]
+                requests_seen.append((method, json.loads(raw_req.decode("utf-8"))))
+
+                if method in drop_next_on_method:
+                    drop_next_on_method.remove(method)
+                    self.close_connection = True
+                    return
+
+                if method == "TriggerHttpError":
+                    body = b'{"error":"bad request"}'
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                resp_obj = {"ok": True, "method": method}
+                if method == "CreateConversation":
+                    resp_obj = {"conversation": {"id": "new-1"}}
+                body = json.dumps(resp_obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        env_patch = {
+            "ANTIGRAVITY_LS_ADDRESS": f"localhost:{port}",
+            "ANTIGRAVITY_CSRF_TOKEN": "test-csrf",
+            "HTTP_PROXY": "http://127.0.0.1:1",
+            "HTTPS_PROXY": "http://127.0.0.1:1",
+        }
+        cli_sessions._close_http_connection()
+        try:
+            with (
+                mock.patch.dict(os.environ, env_patch),
+                mock.patch.object(cli_sessions.os, "name", "nt"),
+            ):
+                # Multiple idempotent calls reuse a single pooled TCP connection and bypass HTTP_PROXY
+                r1 = cli_sessions.call_conversation_service("ListConversations", {"pageSize": 10})
+                r2 = cli_sessions.call_conversation_service("GetConversation", {"conversationId": "a"})
+                r3 = cli_sessions.call_conversation_service("UpdateConversation", {"conversationId": "a"})
+                self.assertTrue(r1["ok"] and r2["ok"] and r3["ok"])
+                self.assertEqual(conn_count, 1)
+                self.assertEqual(cli_sessions._HTTP_STATE["key"], (f"127.0.0.1:{port}", cli_sessions.DEFAULT_TIMEOUT))
+
+                # RemoteDisconnected retries once for idempotent UpdateConversation
+                drop_next_on_method.add("UpdateConversation")
+                r4 = cli_sessions.call_conversation_service("UpdateConversation", {"conversationId": "b"})
+                self.assertTrue(r4["ok"])
+                self.assertEqual(conn_count, 2)
+
+                # CreateConversation must NEVER auto-retry on RemoteDisconnected
+                drop_next_on_method.add("CreateConversation")
+                before_reqs = len(requests_seen)
+                with self.assertRaises(RuntimeError) as ctx:
+                    cli_sessions.call_conversation_service("CreateConversation", {"projectId": "p1"})
+                self.assertIn("Could not connect to", str(ctx.exception))
+                self.assertEqual(len(requests_seen) - before_reqs, 1)
+
+                # Non-2xx status raises clean RuntimeError
+                with self.assertRaises(RuntimeError) as err_ctx:
+                    cli_sessions.call_conversation_service("TriggerHttpError", {})
+                self.assertIn("returned HTTP 400", str(err_ctx.exception))
+
+                # Timeout raises clean timeout RuntimeError
+                with mock.patch.object(http.client.HTTPConnection, "request", side_effect=TimeoutError("slow")):
+                    with self.assertRaises(RuntimeError) as to_ctx:
+                        cli_sessions.call_conversation_service("GetConversation", {"conversationId": "x"}, timeout=5)
+                    self.assertIn("timed out after 5s", str(to_ctx.exception))
+        finally:
+            cli_sessions._close_http_connection()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 if __name__ == "__main__":

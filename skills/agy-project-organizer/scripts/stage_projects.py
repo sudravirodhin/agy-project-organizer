@@ -48,18 +48,54 @@ def resolve_anchor_path(anchor_val, workspace_root):
 
 
 def verify_git_branch(repo_path, branch):
-    for ref in (branch, f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
-        rc = subprocess.run(
-            ["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", ref],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        ).returncode
-        if rc == 0:
-            return True
+    if not branch:
+        return False
+    if not any(ch in branch for ch in "*?["):
+        local_ref = f"refs/heads/{branch}"
+        remote_ref = f"refs/remotes/origin/{branch}"
+        try:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    repo_path,
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "--",
+                    local_ref,
+                    remote_ref,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if proc.returncode == 0:
+                expected = {local_ref, remote_ref}
+                if any(line in expected for line in proc.stdout.splitlines()):
+                    return True
+        except (subprocess.SubprocessError, OSError):
+            return False
+        fallback_refs = (branch,)
+    else:
+        fallback_refs = (branch, f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")
+
+    for ref in fallback_refs:
+        try:
+            rc = subprocess.run(
+                ["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", ref],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            if rc == 0:
+                return True
+        except (subprocess.SubprocessError, OSError):
+            return False
     return False
 
 
-def normalize_resource(item, workspace_root):
+def normalize_resource(item, workspace_root, git_info_cache=None, branch_cache=None):
     if isinstance(item, str):
         folder = item
         kind = None
@@ -79,7 +115,14 @@ def normalize_resource(item, workspace_root):
     if not os.path.isdir(path):
         raise ValueError(f"Directory does not exist: {path}")
 
-    ginfo = audit_env.detect_git_info(path)
+    rp = audit_env.norm_real(path)
+    if git_info_cache is not None and rp in git_info_cache:
+        ginfo = git_info_cache[rp]
+    else:
+        ginfo = audit_env.detect_git_info(path)
+        if git_info_cache is not None:
+            git_info_cache[rp] = ginfo
+
     if kind is None:
         kind = "gitFolder" if (ginfo["is_git"] and ginfo.get("has_commits", True)) else "folderUri"
 
@@ -97,7 +140,14 @@ def normalize_resource(item, workspace_root):
         resolved_branch = branch or ginfo["default_branch"]
         if not resolved_branch:
             raise ValueError(f"Could not detect defaultBranch for {path}; specify it in spec")
-        if not verify_git_branch(path, resolved_branch):
+        bkey = (rp, resolved_branch)
+        if branch_cache is not None and bkey in branch_cache:
+            branch_ok = branch_cache[bkey]
+        else:
+            branch_ok = verify_git_branch(path, resolved_branch)
+            if branch_cache is not None:
+                branch_cache[bkey] = branch_ok
+        if not branch_ok:
             raise ValueError(f"Branch '{resolved_branch}' not found in {path}")
         return {
             "folder": os.path.basename(path),
@@ -140,6 +190,9 @@ def stage_projects(spec_path, out_dir, workspace_root, anchor_name=None, gemini_
     global_floor = audit_env.measure_global_floor(gemini_dir)
     seen_ids = set()
     manifest_entries = []
+    git_info_cache = {}
+    branch_cache = {}
+    repo_cache = {}
 
     for proj in projects_spec:
         name = (proj.get("name") or "").strip()
@@ -162,7 +215,15 @@ def stage_projects(spec_path, out_dir, workspace_root, anchor_name=None, gemini_
         seen_ids.add(proj_id)
 
         raw_resources = proj.get("resources") or []
-        norm_resources = [normalize_resource(r, workspace_root) for r in raw_resources]
+        norm_resources = [
+            normalize_resource(
+                r,
+                workspace_root,
+                git_info_cache=git_info_cache,
+                branch_cache=branch_cache,
+            )
+            for r in raw_resources
+        ]
 
         if "anchor" in proj:
             proj_anchor_val = proj["anchor"]
@@ -241,6 +302,7 @@ def stage_projects(spec_path, out_dir, workspace_root, anchor_name=None, gemini_
             [nr["path"] for nr in norm_resources],
             global_floor,
             anchor_path=proj_anchor_path,
+            repo_cache=repo_cache,
         )
         manifest_entries.append({
             "name": name,
