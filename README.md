@@ -1,6 +1,6 @@
 # agy-project-organizer
 
-Cross-platform (**Linux, macOS, WSL, and Windows**) Antigravity skill/plugin and zero-dependency Python 3 toolkit to audit workspaces, group flat repositories into budget-safe **Anchor-first** projects for the `antigravity.google.com` sidebar, safely back up and roll back `~/.gemini/config/projects/*.json` without `rm`, and transition legacy `CLI Project` threads cleanly.
+Cross-platform (**Linux, macOS, WSL, and Windows**) Antigravity skill/plugin and zero-dependency Node.js ESM (`>= 22`) toolkit to audit workspaces, group flat repositories into budget-safe **Anchor-first** projects for the `antigravity.google.com` sidebar, safely back up and roll back `~/.gemini/config/projects/*.json` without `rm`, and transition legacy `CLI Project` threads cleanly.
 
 ## Prerequisite / Recommended Companion: `agy-rc-restart`
 
@@ -11,16 +11,16 @@ Cross-platform (**Linux, macOS, WSL, and Windows**) Antigravity skill/plugin and
 
 ## Features
 
-1. **Environment & Budget Audit (`audit_env.py`)**
+1. **Environment & Budget Audit (`audit_env.mjs`)**
    - Inventories workspace repos, git default branches, unborn repos (`git init` with no commits), symlink aliases, and existing `~/.gemini/config/projects/*.json` entries (supporting both POSIX `file:///...` and Windows `file:///c%3A/...` / UNC URIs).
    - Calculates Antigravity's `24,000`-byte per-file rule cap, `20,000`-token rules budget (including global/plugin rules), and `20,000`-token customization budget.
    - Flags `CLAUDE.md`-only repos (not auto-loaded by Antigravity), broken `.agents` symlinks, and `--exclude` / `--extra-dir` slices for multi-root setups.
-2. **Anchor-First Project Staging (`stage_projects.py`)**
+2. **Anchor-First Project Staging (`stage_projects.mjs`)**
    - Places your chosen **Anchor Folder** (`cwd` / resource `#0`) first in each project, validates branches, handles unborn git repos gracefully, supports per-project `"anchor": false` and `"settings"`, and refuses to write directly into live `~/.gemini/config/projects/`.
-3. **Non-Destructive Backup & Rollback (`backup_restore.py`)**
+3. **Non-Destructive Backup & Rollback (`backup_restore.mjs`)**
    - Dry-run by default; requires `--yes` to mutate.
    - Never deletes files (`rm`/`unlink` are never called): `restore --yes` moves any extra newly created `<uuid>.json` files into a `pre-restore-<timestamp>/` safety snapshot and refuses backups missing `default-cli-project.json`.
-4. **CLI Project Session Transitions (`cli_sessions.py`)**
+4. **CLI Project Session Transitions (`cli_sessions.mjs`)**
    - `list`, `migrate`, `rename`, `pin`/`unpin`, and `archive`/`unarchive` over Antigravity's local `ConversationService`.
    - `migrate` requires `--model <model-id>` (from `agy models`), performs a read-only `transcript.jsonl` handoff to reset context bloat, preserves pin/star annotations, and skips pinned conversations during `archive` unless `--allow-pinned` is passed.
 
@@ -56,17 +56,17 @@ Both installers also accept `--install-plugin` / `-InstallPlugin` and `--dry-run
 
 ## Quick Start
 
-> On Windows, invoke scripts with `python` instead of `python3`.
+> All helper scripts use zero external dependencies and run identically via `node` across POSIX and Windows.
 
 ```bash
 # 1. Audit workspace repos, rules ceiling, and existing projects
-python3 skills/agy-project-organizer/scripts/audit_env.py --workspace-root ~/workspace --anchor workbench
+node skills/agy-project-organizer/scripts/audit_env.mjs --workspace-root ~/workspace --anchor workbench
 
 # 2. Take a verified pre-change snapshot
-python3 skills/agy-project-organizer/scripts/backup_restore.py backup --label pre-reorg --yes
+node skills/agy-project-organizer/scripts/backup_restore.mjs backup --label pre-reorg --yes
 
 # 3. Stage & validate grouped project JSONs into a scratch directory
-python3 skills/agy-project-organizer/scripts/stage_projects.py \
+node skills/agy-project-organizer/scripts/stage_projects.mjs \
   --spec /tmp/projects-spec.json \
   --out /tmp/agy-projects-staged \
   --workspace-root ~/workspace \
@@ -77,19 +77,19 @@ agy-rc-restart --no-update --delay 5
 
 # 5. Inspect CLI Project threads & preview a migration
 agy models
-python3 skills/agy-project-organizer/scripts/cli_sessions.py list --project-id default-cli-project
-python3 skills/agy-project-organizer/scripts/cli_sessions.py migrate <conv-id> --target-project <uuid-or-name> --model <model-id>
+node skills/agy-project-organizer/scripts/cli_sessions.mjs list --project-id default-cli-project
+node skills/agy-project-organizer/scripts/cli_sessions.mjs migrate <conv-id> --target-project <uuid-or-name> --model <model-id>
 ```
 
 ## Platform Support
 
-- **Python 3.10+ stdlib only** — zero external `pip` dependencies.
+- **Node.js `>= 22.0.0` built-ins only** (zero external `npm` dependencies, ESM `.mjs`).
 - Tested on **Linux** and **Windows 11** (including Windows drive URI encoding, UNC paths, UTF-8 console output, and `127.0.0.1` loopback handling). Compatible with macOS and WSL.
 
 ## Running Tests
 
 ```bash
-python -m unittest discover -s tests -v
+node --test tests/*.test.mjs
 ```
 
 ---

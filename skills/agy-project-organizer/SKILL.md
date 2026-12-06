@@ -19,8 +19,8 @@ Always read [references/schema-and-budgets.md](references/schema-and-budgets.md)
 ## Hard Guardrails
 
 - **Never auto-mutate live `~/.gemini/config/projects/`** without explicit operator approval—always stage generated `<uuid>.json` files into a scratch directory first and present exact backup + copy/restore commands.
-- **Zero-`rm`, dry-run-first mutations:** `scripts/backup_restore.py` (`backup`, `restore`) and `scripts/cli_sessions.py` (`migrate`, `rename`, `archive`, `unarchive`, `pin`, `unpin`) preview changes without mutating anything unless `--yes` is explicitly passed after operator confirmation. `backup_restore.py restore` moves extra live `<uuid>.json` files into a `pre-restore-<timestamp>/` safety snapshot rather than deleting anything, `cli_sessions.py migrate` preserves original source threads by default until confirmed, and `cli_sessions.py archive` skips pinned conversations by default unless `--allow-pinned` is passed.
-- **Never delete or archive `~/.gemini/config/projects/default-cli-project.json`** (`CLI Project`). Deleting it orphans `CLI Project` threads. `backup_restore.py restore` refuses any backup missing `default-cli-project.json`. Archive individual *conversations* inside `CLI Project`, not the fallback project file.
+- **Zero-`rm`, dry-run-first mutations:** `scripts/backup_restore.mjs` (`backup`, `restore`) and `scripts/cli_sessions.mjs` (`migrate`, `rename`, `archive`, `unarchive`, `pin`, `unpin`) preview changes without mutating anything unless `--yes` is explicitly passed after operator confirmation. `backup_restore.mjs restore` moves extra live `<uuid>.json` files into a `pre-restore-<timestamp>/` safety snapshot rather than deleting anything, `cli_sessions.mjs migrate` preserves original source threads by default until confirmed, and `cli_sessions.mjs archive` skips pinned conversations by default unless `--allow-pinned` is passed.
+- **Never delete or archive `~/.gemini/config/projects/default-cli-project.json`** (`CLI Project`). Deleting it orphans `CLI Project` threads. `backup_restore.mjs restore` refuses any backup missing `default-cli-project.json`. Archive individual *conversations* inside `CLI Project`, not the fallback project file.
 - **Never silently overwrite an existing project UUID** if the operator already has active conversations under that project—reuse the UUID in the spec so existing threads stay attached.
 
 ## Workflow
@@ -29,15 +29,15 @@ Always read [references/schema-and-budgets.md](references/schema-and-budgets.md)
 Run the bundled read-only scanner against the operator's workspace root (default `~/environment`):
 
 ```bash
-python3 scripts/audit_env.py --workspace-root ~/environment
+node scripts/audit_env.mjs --workspace-root ~/environment
 ```
 
 If the operator already has a candidate Anchor Folder (e.g., `workbench`), pass `--anchor <folder>` to model its fixed rules and customization floor across every project.
 
 > [!NOTE]
 > **Windows & Multi-Root Workflows:**
-> - On Windows, invoke helper scripts with `python` (not `python3`), and use `--exclude` / `--extra-dir` on `scripts/audit_env.py` to run separate **Work** vs **Personal** passes cleanly.
-> - `scripts/stage_projects.py` encodes Windows drive paths (`file:///c%3A/...`) automatically, supports per-project `"anchor"` (`false` to omit or a folder/path to override) and optional `"settings"`, and falls back unborn git repos (no commits yet) to `folderUri`.
+> - On both POSIX and Windows, invoke helper scripts identically with `node` (`>= 22`, zero npm deps), and use `--exclude` / `--extra-dir` on `scripts/audit_env.mjs` to run separate **Work** vs **Personal** passes cleanly.
+> - `scripts/stage_projects.mjs` encodes Windows drive paths (`file:///c%3A/...`) automatically, supports per-project `"anchor"` (`false` to omit or a folder/path to override) and optional `"settings"`, and falls back unborn git repos (no commits yet) to `folderUri`.
 > - **Safe Windows Daemon Reload:** Never run `agy remote-control stop` directly inside an agent shell hosted by `AntigravityCliDaemon` (it kills the active session). Prefer [`agy-rc-restart`](https://github.com/sudravirodhin/agy-rc-restart) (`agy-rc-restart --no-update --delay 5`, which launches a headless Session-0 `S4U` transient scheduled task with no console window). Only if `agy-rc-restart` is unavailable, use a detached one-shot scheduled task with `-LogonType S4U` (never `Interactive`, which opens a console box on the desktop) or run `agy remote-control stop; agy remote-control start` from a separate interactive shell.
 
 Surface:
@@ -60,7 +60,7 @@ Group related repositories (app + infra + docs/contracts) into focused projects 
 Write a grouping spec JSON and run the staging tool into a scratch directory (never directly into `~/.gemini/config/projects/`):
 
 ```bash
-python3 scripts/stage_projects.py \
+node scripts/stage_projects.mjs \
   --spec /tmp/projects-spec.json \
   --out /tmp/agy-projects-staged \
   --workspace-root ~/environment \
@@ -74,7 +74,7 @@ Present the exact commands for the operator to review/run (or execute only after
 
 ```bash
 # Recommended: verified snapshot + install
-python3 scripts/backup_restore.py backup --label pre-reorg --yes && \
+node scripts/backup_restore.mjs backup --label pre-reorg --yes && \
   cp /tmp/agy-projects-staged/projects/*.json ~/.gemini/config/projects/
 
 # Single-timestamp shell alternative (assigns TS once so paths always match):
@@ -88,11 +88,11 @@ If stale non-default project JSONs should be retired, move only those specific U
 If anything goes wrong or a project split needs to be undone, list backups and run a non-destructive rollback (saves a `pre-restore-<timestamp>/` safety snapshot and moves extra newly added `<uuid>.json` files out cleanly without `rm`):
 
 ```bash
-python3 scripts/backup_restore.py list-backups
+node scripts/backup_restore.mjs list-backups
 # Preview first (dry-run):
-python3 scripts/backup_restore.py restore ~/.gemini/config/projects-backup/<backup-dir>
+node scripts/backup_restore.mjs restore ~/.gemini/config/projects-backup/<backup-dir>
 # Execute after reviewing diff:
-python3 scripts/backup_restore.py restore ~/.gemini/config/projects-backup/<backup-dir> --yes
+node scripts/backup_restore.mjs restore ~/.gemini/config/projects-backup/<backup-dir> --yes
 ```
 
 Then reload Remote Control again so the Web UI reflects the restored state.
@@ -101,30 +101,30 @@ Then reload Remote Control again so the Web UI reflects the restored state.
 Antigravity's `ConversationService` has **no** API to move an existing conversation between projects (`metadata.projectId` is immutable). Help the operator transition cleanly:
 1. List active `CLI Project` sessions (outputs `pin=`/`star=`/`arch=` flags and target project UUIDs):
    ```bash
-   python3 scripts/cli_sessions.py list --project-id default-cli-project
+   node scripts/cli_sessions.mjs list --project-id default-cli-project
    ```
    *(Calls `http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/ListConversations` bypassing HTTP proxies with a 60s default timeout. If the terminal sandbox blocks localhost HTTP, run this single command outside the sandbox or from an interactive shell.)*
 2. **Confirm the operator's target model ID before running `migrate`:**
-   Inspect `~/.gemini/antigravity-cli/settings.json` (`"model"`) and run `agy models` to get exact model IDs. `CreateConversation` defaults to `flash` if omitted and maps generic aliases like `"pro"` differently from the user's configured default, so `scripts/cli_sessions.py migrate` requires `--model <model-id>`.
+   Inspect `~/.gemini/antigravity-cli/settings.json` (`"model"`) and run `agy models` to get exact model IDs. `CreateConversation` defaults to `flash` if omitted and maps generic aliases like `"pro"` differently from the user's configured default, so `scripts/cli_sessions.mjs migrate` requires `--model <model-id>`.
 3. For each active thread worth keeping, pick one of the three transition paths:
-   - **Programmatic transcript handoff (`cli_sessions.py migrate`, recommended for long/pinned threads):** Calls `CreateConversation` directly inside the target project, preserves title and pinned/starred annotations (`--no-preserve-pin` opts out), resets accumulated context bloat on long threads, leaves the original untouched until confirmed, and prompts the new agent to read the source `transcript.jsonl` read-only via `read_file` without running mutations:
+   - **Programmatic transcript handoff (`cli_sessions.mjs migrate`, recommended for long/pinned threads):** Calls `CreateConversation` directly inside the target project, preserves title and pinned/starred annotations (`--no-preserve-pin` opts out), resets accumulated context bloat on long threads, leaves the original untouched until confirmed, and prompts the new agent to read the source `transcript.jsonl` read-only via `read_file` without running mutations:
      ```bash
-     python3 scripts/cli_sessions.py migrate <conversation-id> --target-project <target-project-uuid> --model <model-id> --yes
+     node scripts/cli_sessions.mjs migrate <conversation-id> --target-project <target-project-uuid> --model <model-id> --yes
      ```
      For batch transitions, save a reversible JSON manifest of pre-change conversation IDs, `title`/`pinned`/`archived` flags, and `old_id -> new_id` mappings before mutating so rollback is one command.
      - **Warn the operator about quota, runtime, pacing, and unread badges:**
-       - **Model quota:** Local Python scripts (`audit_env.py`, `stage_projects.py`, `backup_restore.py`, `cli_sessions.py list|rename|pin|unpin|archive|unarchive`) and interactive `/fork` consume `0` model quota. Each `migrate` thread, by contrast, triggers an asynchronous handoff turn of `~4–6` LLM calls (`~110k–180k` uncached input, `~225k–350k` cached input, and `~4k–6k` output tokens).
+       - **Model quota:** Local Node.js scripts (`audit_env.mjs`, `stage_projects.mjs`, `backup_restore.mjs`, `cli_sessions.mjs list|rename|pin|unpin|archive|unarchive`) and interactive `/fork` consume `0` model quota. Each `migrate` thread, by contrast, triggers an asynchronous handoff turn of `~4–6` LLM calls (`~110k–180k` uncached input, `~225k–350k` cached input, and `~4k–6k` output tokens).
        - **Selective migration (don't waste quota):** Reserve `migrate` for active or pinned threads worth continuing (compacting `400k+`-context threads down to `~20k`); archive older/finished threads directly without recreating them.
        - **Runtime & pacing:** Each `migrate` call takes `~30–60s` (`~5–8+` minutes when populating `25–40` threads in paced waves of `5–6`). Use a resumable JSON manifest and wait for spawned threads to settle to `RUN_STATE_IDLE` rather than re-running and creating duplicates.
        - **Unread badges:** `ConversationService` has no documented mark-as-read RPC or `unread` field in `UpdateConversation`, so newly created `migrate` threads will show an unread badge in the Web UI sidebar until you open/click them.
    - **Interactive `/fork` (full step-for-step history clone):**
-     `agy -r <conversation-id>` → inside the prompt run `/fork <target-project-uuid>` (then optionally pin the replacement with `python3 scripts/cli_sessions.py pin <new-conv-id> --yes`)
+     `agy -r <conversation-id>` → inside the prompt run `/fork <target-project-uuid>` (then optionally pin the replacement with `node scripts/cli_sessions.mjs pin <new-conv-id> --yes`)
    - **Manual UI `@`-mention:** Open a new conversation in the target project on `antigravity.google.com` (or `agy --project="<Project Name>"`) and `@`-mention the prior thread for context.
 4. **Only after explicit operator confirmation**, rename/pin replacements or archive finished originals inside `CLI Project` (pinned conversations are skipped unless `--allow-pinned` is passed; preserves `default-cli-project.json`; reversible later with `unarchive`):
    ```bash
-   python3 scripts/cli_sessions.py archive <conv-id-1> <conv-id-2> --yes
+   node scripts/cli_sessions.mjs archive <conv-id-1> <conv-id-2> --yes
    # Rename/pin replacements or undo archive if needed:
-   python3 scripts/cli_sessions.py rename <new-conv-id> --title "Exact Title" --yes
-   python3 scripts/cli_sessions.py pin <new-conv-id> --yes
-   python3 scripts/cli_sessions.py unarchive <conv-id-1> --yes
+   node scripts/cli_sessions.mjs rename <new-conv-id> --title "Exact Title" --yes
+   node scripts/cli_sessions.mjs pin <new-conv-id> --yes
+   node scripts/cli_sessions.mjs unarchive <conv-id-1> --yes
    ```

@@ -70,6 +70,18 @@ else {
     Write-Output "Installed skill: $SkillDest"
 }
 
+if ($null -eq (Get-Command -Name 'node' -ErrorAction SilentlyContinue)) {
+    Write-Output ""
+    Write-Output "Tip: 'node' was not found on PATH. These scripts require Node.js >= 22."
+}
+else {
+    $NodeMajor = [int]((node -p "process.versions.node.split('.')[0]" 2>$null))
+    if ($NodeMajor -lt 22) {
+        Write-Output ""
+        Write-Output "Tip: Detected Node.js v$NodeMajor; Node.js >= 22 is recommended."
+    }
+}
+
 if ($null -eq (Get-Command -Name 'agy-rc-restart' -ErrorAction SilentlyContinue)) {
     Write-Output ""
     Write-Output "Tip: 'agy-rc-restart' was not found on PATH."

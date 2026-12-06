@@ -85,14 +85,25 @@ if (( INSTALL_PLUGIN == 1 )); then
   rm -rf "${PLUGIN_DEST}/assets" "${PLUGIN_DEST}/skills/agy-project-organizer"
   cp -R "${SCRIPT_DIR}/assets" "${PLUGIN_DEST}/assets"
   cp -R "${SKILL_SRC}" "${PLUGIN_DEST}/skills/agy-project-organizer"
-  chmod 755 "${PLUGIN_DEST}/skills/agy-project-organizer/scripts/"*.py
+  chmod 755 "${PLUGIN_DEST}/skills/agy-project-organizer/scripts/"*.mjs
   echo "Installed plugin: ${PLUGIN_DEST}"
 else
   mkdir -p "$(dirname "${SKILL_DEST}")"
   rm -rf "${SKILL_DEST}"
   cp -R "${SKILL_SRC}" "${SKILL_DEST}"
-  chmod 755 "${SKILL_DEST}/scripts/"*.py
+  chmod 755 "${SKILL_DEST}/scripts/"*.mjs
   echo "Installed skill: ${SKILL_DEST}"
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+  echo ""
+  echo "Tip: 'node' was not found on PATH. These scripts require Node.js >= 22."
+else
+  NODE_MAJOR="$(node -p "process.versions.node.split('.')[0]" 2>/dev/null || echo 0)"
+  if (( NODE_MAJOR < 22 )); then
+    echo ""
+    echo "Tip: Detected Node.js v${NODE_MAJOR}; Node.js >= 22 is recommended."
+  fi
 fi
 
 if ! command -v agy-rc-restart >/dev/null 2>&1; then
