@@ -16,6 +16,7 @@ import {
   fileUriToPath,
   measureGlobalFloor,
   measureRepo,
+  normReal,
   parseResourcePaths,
   parseSkillIndexBytes,
   runAudit,
@@ -325,7 +326,10 @@ describe('audit_env.mjs', () => {
       },
     };
     fs.writeFileSync(path.join(projectsDir, `${projObj.id}.json`), JSON.stringify(projObj), 'utf8');
-    assert.deepEqual(parseResourcePaths(projObj), [r2, r1]);
+    assert.deepEqual(
+      parseResourcePaths(projObj).map((p) => normReal(p)),
+      [normReal(r2), normReal(r1)],
+    );
 
     let calls = 0;
     const spyMeasure = (rp, aReal) => {
