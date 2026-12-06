@@ -1,6 +1,6 @@
 {
   "name": "agy-project-organizer",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Zero-dependency Antigravity project organizer toolkit and skill (Node.js ESM)",
   "type": "module",
   "private": true,
@@ -8,6 +8,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "cache:refresh": "node tools/refresh_cache.mjs"
   }
 }

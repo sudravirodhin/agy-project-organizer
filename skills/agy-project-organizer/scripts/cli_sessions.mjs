@@ -10,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   CliUsageError,
+  DEFAULT_PROJECTS_DIR,
   expandPath,
   parseCliFlags,
   quoteCmdArg,
@@ -20,7 +21,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const DEFAULT_TIMEOUT = 60;
-export const DEFAULT_PROJECTS_DIR = '~/.gemini/config/projects';
+export { DEFAULT_PROJECTS_DIR };
 export const IDEMPOTENT_METHODS = new Set([
   'ListConversations',
   'GetConversation',

@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   CliUsageError,
+  DEFAULT_PROJECTS_DIR,
   expandPath,
   formatTimestampLocal,
   isPlainObject,
@@ -19,7 +20,7 @@ import {
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
-export const DEFAULT_PROJECTS_DIR = '~/.gemini/config/projects';
+export { DEFAULT_PROJECTS_DIR };
 export const DEFAULT_BACKUP_ROOT = '~/.gemini/config/projects-backup';
 export const DEFAULT_CLI_FILENAME = 'default-cli-project.json';
 export const LABEL_RE = /^[A-Za-z0-9._-]+$/;

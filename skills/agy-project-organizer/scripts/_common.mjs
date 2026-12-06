@@ -6,6 +6,8 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
+export const DEFAULT_PROJECTS_DIR = '~/.gemini/config/projects';
+
 /**
  * Custom error for invalid CLI usage so library callers and tests can inspect
  * errors without forcing process termination inside argument parsers.

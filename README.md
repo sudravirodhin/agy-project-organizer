@@ -5,7 +5,7 @@ Cross-platform (**Linux, macOS, WSL, and Windows**) Antigravity skill/plugin and
 ## Prerequisite / Recommended Companion: `agy-rc-restart`
 
 > **Recommended Companion:** **[`sudravirodhin/agy-rc-restart`](https://github.com/sudravirodhin/agy-rc-restart)**  
-> Whenever you install newly staged project JSONs into `~/.gemini/config/projects/` or roll back a backup, the Antigravity Remote Control daemon must be restarted so `antigravity.google.com` refreshes your project sidebar. Calling `agy remote-control stop` directly inside an agent session kills the calling turn mid-flight—so `agy-project-organizer` relies on `agy-rc-restart --no-update --delay 5` for safe detached reloads on both Unix (`systemd-run --user` / `setsid` / `nohup`) and Windows (headless Session-0 `S4U` Scheduled Task / detached CIM-WMI).
+> Antigravity's built-in Web UI updater now covers routine `agy` CLI updates, while `agy-rc-restart` remains essential alongside `agy-project-organizer`: whenever you install newly staged project JSONs into `~/.gemini/config/projects/` or roll back a backup, the Antigravity Remote Control daemon must be restarted so `antigravity.google.com` refreshes your project sidebar. Calling `agy remote-control stop` directly inside an agent session kills the calling turn mid-flight—so `agy-project-organizer` relies on `agy-rc-restart --reload-only --delay 5` (alias `--no-update`) for safe detached reloads on both Unix (`systemd-run --user` / `setsid` / `nohup`) and Windows (headless Session-0 `S4U` Scheduled Task / detached CIM-WMI).
 >
 > **Fallback if `agy-rc-restart` is not installed:** Stop and start Remote Control manually from a separate interactive shell (`agy remote-control stop && agy remote-control start` on POSIX, or `agy remote-control stop; agy remote-control start` on Windows).
 
@@ -73,7 +73,7 @@ node skills/agy-project-organizer/scripts/stage_projects.mjs \
   --anchor workbench
 
 # 4. Copy staged *.json into ~/.gemini/config/projects/ and reload safely via agy-rc-restart
-agy-rc-restart --no-update --delay 5
+agy-rc-restart --reload-only --delay 5    # alias: --no-update --delay 5
 
 # 5. Inspect CLI Project threads & preview a migration
 agy models
